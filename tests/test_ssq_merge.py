@@ -339,20 +339,57 @@ class SongListSize(Base):
         pad = "x" * 2000
         return [music_block(f"b{i:03d}", 2000 + i, FOUR, title=pad) for i in range(n)]
 
-    def _grow(self, install):
+    def _grow(self, install, ask=None):
         src = self.src({"wxyz.ssq": make_ssq(SP4_IDS)},
                        [music_block("wxyz", 5100, FOUR, title="y" * 300000)])
-        self.import_all(install, self.scan(src))
+        tool.run_import(install, self.scan(src), ["wxyz"], self.log, False, ask)
         return synth.target_musicdb(install)
 
-    def test_unpatched_game_is_not_pushed_past_1mb(self):
-        install = make_install(self.tmp / "game", self._big_blocks(220), dll_supported=False)
-        before = (install / "data" / "arc" / "startup.arc").read_bytes()
-        self.assertLess(len(before), 1024 * 1024)
+    def _arc(self, install):
+        return (install / "data" / "arc" / "startup.arc").read_bytes()
+
+    def _dll(self, install):
+        return (install / "modules" / "gamemdx.dll").read_bytes()
+
+    def test_full_song_list_is_left_alone_when_nobody_can_answer(self):
+        install = make_install(self.tmp / "game", self._big_blocks(220), song_buffer=0x100000)
+        arc, dll = self._arc(install), self._dll(install)
+        self.assertLess(len(arc), 1024 * 1024)
         self._grow(install)
-        self.assertEqual((install / "data" / "arc" / "startup.arc").read_bytes(), before)
+        self.assertEqual(self._arc(install), arc)
+        self.assertEqual(self._dll(install), dll)
         self.assertIn("STOPPED", self.logtext())
 
-    def test_modded_game_may_grow_past_1mb(self):
+    def test_answering_no_changes_nothing(self):
+        install = make_install(self.tmp / "game", self._big_blocks(220), song_buffer=0x100000)
+        arc, dll = self._arc(install), self._dll(install)
+        asked = []
+        self._grow(install, lambda q: asked.append(q) or False)
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(self._arc(install), arc)
+        self.assertEqual(self._dll(install), dll)
+
+    def test_answering_yes_raises_the_limit_and_imports(self):
+        install = make_install(self.tmp / "game", self._big_blocks(220), song_buffer=0x100000)
+        dll = self._dll(install)
+        self.assertIn("wxyz", self._grow(install, lambda q: True))
+        new = self._dll(install)
+        self.assertEqual(synth.at.read_musicdb_buffer_size(new), 0x400000)
+        self.assertEqual(len([i for i in range(len(dll)) if dll[i] != new[i]]), 2)
+        bak = install / "modules" / ("gamemdx.dll" + tool.BACKUP_SUFFIX)
+        self.assertEqual(bak.read_bytes(), dll)
+
+    def test_already_raised_game_imports_without_asking(self):
+        install = make_install(self.tmp / "game", self._big_blocks(220), song_buffer=0x400000)
+        asked = []
+        self.assertIn("wxyz", self._grow(install, lambda q: asked.append(q) or True))
+        self.assertEqual(asked, [])
+
+    def test_unrecognised_dll_is_never_patched(self):
         install = make_install(self.tmp / "game", self._big_blocks(220))
-        self.assertIn("wxyz", self._grow(install))
+        arc, dll = self._arc(install), self._dll(install)
+        asked = []
+        self._grow(install, lambda q: asked.append(q) or True)
+        self.assertEqual(asked, [])
+        self.assertEqual(self._arc(install), arc)
+        self.assertEqual(self._dll(install), dll)

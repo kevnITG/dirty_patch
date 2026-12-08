@@ -684,6 +684,95 @@ def read_thumbnail_loop_limit(data: bytes):
     return found[1] if found is not None else None
 
 
+MUSICDB_PATH_STRING = b"/data/gamedata/musicdb.xml"
+_MUSICDB_BUFFER_SIZES = (0x100000, 0x200000, 0x400000, 0x800000)
+
+
+def find_musicdb_buffer(data: bytes):
+    """Locate the two numbers that size the buffer the game reads its song list
+    into: `mov edx, N` (allocate) and `mov dword [rsp+20h], N` (read at most N).
+
+    Found by structure, not by a fixed offset: the song-list path string -> the
+    one instruction that loads it -> the allocate just before it and the read
+    just after it. Returns (alloc_imm_offset, read_imm_offset, N) or None when
+    anything about the code is not exactly as expected.
+    """
+    try:
+        secs = _pe_sections(data)
+    except Exception:
+        return None
+
+    def f2r(f):
+        for va, sz, rp, _ in secs:
+            if rp <= f < rp + sz:
+                return va + (f - rp)
+        return None
+
+    hit = data.find(b"\x00" + MUSICDB_PATH_STRING + b"\x00")
+    if hit < 0:
+        return None
+    srva = f2r(hit + 1)
+    text = next((s for s in secs if s[3] == ".text"), None)
+    if srva is None or text is None:
+        return None
+    _tva, tsz, tp, _ = text
+
+    found = []
+    for i in range(tp, tp + tsz - 7):
+        if not (0x48 <= data[i] <= 0x4F and data[i + 1] == 0x8D
+                and (data[i + 2] & 0xC7) == 0x05):
+            continue
+        disp = struct.unpack_from("<i", data, i + 3)[0]
+        if f2r(i) + 7 + disp != srva:
+            continue
+        allocs = [j for j in range(max(tp, i - 48), i)
+                  if data[j] == 0xBA and data[j + 5] == 0xE8]
+        reads = [j for j in range(i, min(tp + tsz - 8, i + 0x100))
+                 if data[j:j + 4] == b"\xC7\x44\x24\x20"]
+        if len(allocs) != 1 or len(reads) != 1:
+            return None
+        a_off, r_off = allocs[0] + 1, reads[0] + 4
+        a_val = struct.unpack_from("<I", data, a_off)[0]
+        r_val = struct.unpack_from("<I", data, r_off)[0]
+        if a_val != r_val or a_val not in _MUSICDB_BUFFER_SIZES:
+            return None
+        found.append((a_off, r_off, a_val))
+    return found[0] if len(found) == 1 else None
+
+
+def read_musicdb_buffer_size(data: bytes):
+    found = find_musicdb_buffer(data)
+    return found[2] if found else None
+
+
+def raise_musicdb_buffer(dll_path: Path, new_size: int = MUSICDB_MAX_BYTES,
+                         backup_suffix: str = ".bak_preSpecialSSQImporter"):
+    """Make the game's song-list buffer bigger. Returns (old_size, new_size).
+    Raises RuntimeError if the code cannot be located -- never guesses."""
+    if new_size not in _MUSICDB_BUFFER_SIZES:
+        raise ValueError(f"unsupported buffer size {new_size:#x}")
+    data = dll_path.read_bytes()
+    found = find_musicdb_buffer(data)
+    if found is None:
+        raise RuntimeError(
+            f"cannot locate the song-list buffer in {dll_path.name}; "
+            "refusing to patch a guessed offset")
+    a_off, r_off, old = found
+    if old >= new_size:
+        return old, old
+    bak = dll_path.with_name(dll_path.name + backup_suffix)
+    if not bak.exists():
+        shutil.copy2(dll_path, bak)
+    patched = bytearray(data)
+    struct.pack_into("<I", patched, a_off, new_size)
+    struct.pack_into("<I", patched, r_off, new_size)
+    dll_path.write_bytes(bytes(patched))
+    if read_musicdb_buffer_size(dll_path.read_bytes()) != new_size:
+        dll_path.write_bytes(data)
+        raise RuntimeError("patch did not verify; original restored")
+    return old, new_size
+
+
 def raise_thumbnail_loop_limit(dll_path: Path, new_limit: int = THUMBNAIL_LIMIT_HEADROOM,
                                backup_suffix: str = ".bak_preSpecialSSQImporter"):
     """Widen the thumbnail enumeration loop so added arcs are actually opened.

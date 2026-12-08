@@ -84,8 +84,31 @@ def musicdb(blocks) -> str:
 FILLER = [music_block(f"zz{i:02d}", 100 + i, [1, 2, 3, 4, 0, 0, 2, 3, 4, 0]) for i in range(3)]
 
 
+def add_song_buffer_code(dll: bytearray, size: int) -> None:
+    """Give the stand-in DLL a PE header and the two instructions that size the
+    game's song-list buffer, laid out the way the real DLL has them."""
+    import struct
+    pe = 0x80
+    struct.pack_into("<I", dll, 0x3C, pe)
+    dll[pe:pe + 4] = b"PE\0\0"
+    struct.pack_into("<H", dll, pe + 6, 1)       # one section
+    struct.pack_into("<H", dll, pe + 20, 0xF0)   # optional header size
+    sec = pe + 24 + 0xF0
+    dll[sec:sec + 8] = b".text\0\0\0"
+    struct.pack_into("<IIII", dll, sec + 8, 0x3000, 0x1000, 0x3000, 0x400)
+    code, text = 0x1000, 0x2000
+    dll[text - 1:text + len(at.MUSICDB_PATH_STRING) + 1] = b"\0" + at.MUSICDB_PATH_STRING + b"\0"
+    alloc = b"\x45\x33\xC0\xBA" + struct.pack("<I", size) + b"\xE8\0\0\0\0"
+    lea_at = code + len(alloc)
+    disp = (0x1000 + text - 0x400) - (0x1000 + lea_at - 0x400 + 7)
+    lea = b"\x48\x8D\x15" + struct.pack("<i", disp)
+    read = b"\x90" * 16 + b"\xC7\x44\x24\x20" + struct.pack("<I", size)
+    blob = alloc + lea + read
+    dll[code:code + len(blob)] = blob
+
+
 def make_install(root: Path, blocks, ssq: dict = None, dll_routes: dict = None,
-                 dll_supported: bool = True) -> Path:
+                 dll_supported: bool = True, song_buffer: int = None) -> Path:
     """Create a fake install: startup.arc (+musicdb), gamemdx.dll stand-in, ssq files."""
     (root / "modules").mkdir(parents=True, exist_ok=True)
     (root / "data" / "arc").mkdir(parents=True, exist_ok=True)
@@ -106,6 +129,8 @@ def make_install(root: Path, blocks, ssq: dict = None, dll_routes: dict = None,
         for bn, nibs in (dll_routes or {}).items():
             dll[off:off + 8] = bn.encode("ascii").ljust(5, b"\x00") + at.encode_routing_nibbles(nibs)
             off += 8
+    if song_buffer:
+        add_song_buffer_code(dll, song_buffer)
     (root / "modules" / "gamemdx.dll").write_bytes(bytes(dll))
     return root
 

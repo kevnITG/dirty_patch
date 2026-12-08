@@ -591,18 +591,33 @@ def _replace_music_block(xml: str, basename: str, entry: str) -> tuple[str, bool
     return new_xml, bool(n)
 
 
-def _modded_dll_present(install_root: Path) -> bool:
+EXPAND_QUESTION = (
+    "These songs make the game's song list bigger than the game can read "
+    "({projected:,} bytes; this game reads up to {limit:,}).\n\n"
+    "The tool can raise that limit to {new:,} bytes by changing two numbers in "
+    "modules\\gamemdx.dll. A backup of the DLL is kept next to it.\n\n"
+    "Raise the limit and carry on?\n\n"
+    "No = stop here and leave the song list as it is.")
+
+
+def song_list_limit(install_root: Path) -> tuple[int, bool]:
+    """(bytes of song list this game can read, whether the tool can raise it)."""
     try:
         data = (install_root / "modules" / "gamemdx.dll").read_bytes()
+        size = add_song.read_musicdb_buffer_size(data)
     except OSError:
-        return False
-    off = add_song.SSQ_ROUTING_TABLE_OFFSET
-    return data[off:off + 8] == add_song._SSQ_ROUTING_MARKER
+        size = None
+    if size is None:
+        return add_song.MUSICDB_WARN_BYTES, False
+    return size, size < add_song.MUSICDB_MAX_BYTES
 
 
 def patch_all_startup_variants(install_root: Path, new_entries: list[str], log,
-                               overwrite: bool = False, difflv_updates: Optional[dict] = None) -> int:
+                               overwrite: bool = False, difflv_updates: Optional[dict] = None,
+                               ask_expand=None) -> int:
     touched = 0
+    limit, can_raise = song_list_limit(install_root)
+    declined = False
     for rel in STARTUP_ARC_VARIANTS:
         p = install_root / rel
         if not p.is_file():
@@ -616,7 +631,6 @@ def patch_all_startup_variants(install_root: Path, new_entries: list[str], log,
             log(f"  WARN: {rel} has no embedded musicdb.xml, skipping")
             continue
         xml = files[mdb_name].decode("utf-8")
-        size_before = len(files[mdb_name])
         added_here = 0
         for entry in new_entries:
             m = re.search(r"<basename>([^<]+)</basename>", entry)
@@ -652,20 +666,30 @@ def patch_all_startup_variants(install_root: Path, new_entries: list[str], log,
                 f"changes written to this file."
             )
             continue
-        if projected > add_song.MUSICDB_WARN_BYTES:
-            if size_before <= add_song.MUSICDB_WARN_BYTES and not _modded_dll_present(install_root):
-                log(
-                    f"  STOPPED: adding these songs would grow this game's song list "
-                    f"past 1 MB ({projected:,} bytes). A game without the modded "
-                    f"gamemdx.dll (C's version) crashes at boot when the list is that "
-                    f"big, and this game does not have it. {rel} was not changed. "
-                    f"Install that patch first, then import again."
-                )
-                continue
+        if projected > limit:
+            if can_raise and not declined and ask_expand is not None and ask_expand(
+                    EXPAND_QUESTION.format(projected=projected, limit=limit,
+                                           new=add_song.MUSICDB_MAX_BYTES)):
+                try:
+                    old, limit = add_song.raise_musicdb_buffer(
+                        install_root / "modules" / "gamemdx.dll",
+                        add_song.MUSICDB_MAX_BYTES, BACKUP_SUFFIX)
+                    can_raise = False
+                    log(f"  raised the game's song-list limit from {old:,} to {limit:,} "
+                        f"bytes in gamemdx.dll (backup: gamemdx.dll{BACKUP_SUFFIX})")
+                except Exception as e:
+                    log(f"  couldn't raise the song-list limit: {e}")
+            else:
+                declined = True
+        if projected > limit:
             log(
-                f"  note: {rel} song list is {projected:,} bytes, over the 1 MB a "
-                f"stock game can read. Fine with the modded gamemdx.dll."
+                f"  STOPPED: these songs would make the game's song list "
+                f"{projected:,} bytes and this game reads up to {limit:,}. A list "
+                f"that is too big crashes the game at boot, so {rel} was not "
+                f"changed. Import fewer songs"
+                + (", or run again and say Yes to raising the limit." if can_raise else ".")
             )
+            continue
         bak = p.with_name(p.name + BACKUP_SUFFIX)
         if not bak.exists():
             shutil.copy2(p, bak)
@@ -1528,7 +1552,7 @@ def write_thumbnail_arc(install_root: Path, thumb_entries: list, build_dir: Path
 
 
 def run_import(install_root: Path, songs: dict[str, SongAssets], selected: list[str], log,
-               overwrite_existing: bool = False) -> None:
+               overwrite_existing: bool = False, ask_expand=None) -> None:
     for bn in selected:
         sa = songs.get(bn)
         if sa and any(source_overlaps_install(Path(f).parent, install_root)
@@ -1626,7 +1650,7 @@ def run_import(install_root: Path, songs: dict[str, SongAssets], selected: list[
         if entries or difflv_updates:
             log("\nPatching startup.arc (all variants on disk)...")
             n = patch_all_startup_variants(install_root, entries, log, overwrite_existing,
-                                           difflv_updates)
+                                           difflv_updates, ask_expand)
             log(f"  patched {n} startup.arc variant(s)")
             try:
                 sync_loose_musicdb(install_root, entries, log, overwrite_existing,
@@ -2070,12 +2094,22 @@ class App:
 
     def _run_import_thread(self, selected: list[str], overwrite: bool = False):
         try:
-            run_import(self.install_root, self.songs, selected, self.log, overwrite)
+            run_import(self.install_root, self.songs, selected, self.log, overwrite,
+                       self._ask_from_worker)
         except Exception as e:
             self.log(f"\nFATAL ERROR: {e}\n{traceback.format_exc()}")
             self.log_queue.put("__ERROR__:" + str(e))
         finally:
             self.log_queue.put("__DONE__")
+
+    def _ask_from_worker(self, question: str) -> bool:
+        """Called on the import thread: show a Yes/No box on the window's own
+        thread and wait for the answer."""
+        self._ask_answer = False
+        self._ask_event = threading.Event()
+        self.log_queue.put("__ASK__:" + question)
+        self._ask_event.wait()
+        return self._ask_answer
 
     def _drain_log_queue(self):
         try:
@@ -2086,6 +2120,13 @@ class App:
                     self.import_btn.configure(state="normal")
                     self._refresh_target_status()
                     self._populate_tree()
+                    continue
+                if msg.startswith("__ASK__:"):
+                    try:
+                        self._ask_answer = bool(messagebox.askyesno(
+                            "Song list is full", msg[len("__ASK__:"):]))
+                    finally:
+                        self._ask_event.set()
                     continue
                 if msg.startswith("__ERROR__:"):
                     messagebox.showerror("Import failed", msg[len("__ERROR__:") :])
