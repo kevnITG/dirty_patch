@@ -260,3 +260,41 @@ class TemplateKeepsEntries(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SameFolderGuard(Base):
+    def test_game_folder_is_refused_as_its_own_source(self):
+        install = self.tmp / "game"
+        make_install(install, [music_block("abcd", 1000, ALL5)],
+                     ssq={"abcd.ssq": make_ssq(SP5_IDS)})
+        for src in (install, self.tmp, install / "data", install / "data" / "mdb_apx" / "ssq"):
+            self.assertTrue(tool.source_overlaps_install(src, install), src)
+        other = self.tmp / "source pack"
+        other.mkdir()
+        self.assertFalse(tool.source_overlaps_install(other, install))
+        self.assertFalse(tool.source_overlaps_install(install / "new songs", install))
+
+    def test_importing_a_game_into_itself_changes_nothing(self):
+        install = self.tmp / "game"
+        make_install(install, [music_block("abcd", 1000, ALL5)],
+                     ssq={"abcd.ssq": make_ssq(SP5_IDS)})
+        before = {p: p.read_bytes() for p in install.rglob("*") if p.is_file()}
+        songs = self.scan(install)
+        self.import_all(install, songs, overwrite=True)
+        after = {p: p.read_bytes() for p in install.rglob("*") if p.is_file()}
+        self.assertEqual(before, after)
+        self.assertIn("Nothing was imported", self.logtext())
+
+
+class TemplateSeries(Base):
+    def test_invented_entry_uses_the_games_own_highest_series(self):
+        install = self.tmp / "game"
+        block = music_block("abcd", 1000, ALL5).replace(
+            '<series __type="u8">21</series>', '<series __type="u8">22</series>')
+        make_install(install, [block], ssq={"abcd.ssq": make_ssq(SP5_IDS)})
+        self.assertEqual(tool.target_series(install, self.log), 22)
+        src = self.src({"wxyz.ssq": make_ssq(SP5_IDS)})
+        songs = self.scan(src)
+        tool.write_musicdb_template(src, songs, install, self.log)
+        text = (src / "musicdb.xml").read_text(encoding="utf-8")
+        self.assertIn('<series __type="u8">22</series>', text)

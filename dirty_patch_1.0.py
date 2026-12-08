@@ -708,10 +708,10 @@ def patch_routing_table_safe(dll_path: Path, entries: list[tuple[str, bytes]], l
         log(
             f"  WARN: routing-table marker mismatch at 0x{offset:X} "
             f"(expected {marker.hex(' ')}, got {found.hex(' ')}).\n"
-            f"  This tool's DLL patch only supports the exact gamemdx.dll "
-            f"shipped in 'Latest Patch (rev. 7-25-26).zip'. Skipping — "
-            f"apply that patch first if you need tiered-SSQ songs to load "
-            f"the correct chart per difficulty."
+            f"  This tool only knows the modded gamemdx.dll (C's version, "
+            f"checked up to 'Latest Patch (rev. 12-4-26)'). Skipping: install "
+            f"that patch first if you need songs with a separate step file "
+            f"per difficulty to load the right chart."
         )
         return False
 
@@ -847,7 +847,7 @@ def bpm_range_from_ssq(path: Path):
     return None
 
 
-def synthesize_entry(bn: str, sa: SongAssets, mcode: int) -> str:
+def synthesize_entry(bn: str, sa: SongAssets, mcode: int, series: int = 21) -> str:
     """Build a <music> block for a song the source has charts for but no metadata.
 
     Everything derivable from the files is filled in; title and artist are left
@@ -883,7 +883,7 @@ def synthesize_entry(bn: str, sa: SongAssets, mcode: int) -> str:
         if lo != hi:
             parts.append(f'<bpmmin __type="u16">{lo}</bpmmin>')
         parts.append(f'<bpmmax __type="u16">{hi}</bpmmax>')
-    parts.append('<series __type="u8">21</series>')
+    parts.append(f'<series __type="u8">{series}</series>')
     parts.append('<limited_ary __type="s32" __count="10">'
                  + " ".join(map(str, limited)) + "</limited_ary>")
     parts.append('<diffLv __type="u8" __count="10">'
@@ -907,6 +907,50 @@ Can't get either? Click 'Write musicdb template'. It makes a musicdb.xml in this
 folder with the levels and BPM filled in from the charts, and the file name as the
 title. Open it in Notepad, type the real title and artist, save, pick the folder again.
 """
+
+
+def source_overlaps_install(source: Path, install_root: Path) -> bool:
+    """True when the folder picked as the song source is the game this tool is
+    patching: the game folder itself, a folder that contains it, or its own
+    data / modules / prop folders. Importing a game into itself rewrites the
+    game's files from themselves and can leave it unable to boot."""
+    try:
+        src = Path(source).resolve()
+        inst = Path(install_root).resolve()
+    except OSError:
+        return False
+    if src == inst or src in inst.parents:
+        return True
+    for sub in ("data", "modules", "prop"):
+        guarded = inst / sub
+        if src == guarded or guarded in src.parents:
+            return True
+    return False
+
+
+SAME_FOLDER_HELP = (
+    "That folder is the game this tool is sitting in.\n\n"
+    "This tool adds songs TO the game folder it is in, FROM the folder you pick. "
+    "Picking the same game for both would rewrite the game from itself and can "
+    "stop it from booting, so nothing was done.\n\n"
+    "Put the tool in the game you want to add songs to, then pick the other "
+    "game or song folder here.")
+
+
+def target_series(install_root: Path, log) -> int:
+    """The highest <series> value in the game's own song list, so an invented
+    entry lands in a version folder the game really has. 21 if it can't be read."""
+    p = install_root / "data" / "arc" / "startup.arc"
+    try:
+        files, _, _, _ = add_song._parse_arc_like(p.read_bytes())
+        xml = files.get(add_song.MUSICDB_ARC_PATH)
+        vals = [int(v) for v in re.findall(r"<series[^>]*>(\d+)</series>",
+                                           xml.decode("utf-8", "replace"))] if xml else []
+        if vals:
+            return max(vals)
+    except Exception as e:
+        log(f"  WARN: couldn't read the game's song list for the version number: {e}")
+    return 21
 
 
 def write_musicdb_template(source_root: Path, songs: dict, install_root: Path, log) -> Optional[Path]:
@@ -935,12 +979,13 @@ def write_musicdb_template(source_root: Path, songs: dict, install_root: Path, l
             log(f"  backed up existing {dst.name} -> {bak.name}")
 
     next_mcode = 90000
+    series = target_series(install_root, log)
     blocks = []
     for bn in sorted(missing):
         while next_mcode in used:
             next_mcode += 1
         used.add(next_mcode)
-        blocks.append(synthesize_entry(bn, missing[bn], next_mcode))
+        blocks.append(synthesize_entry(bn, missing[bn], next_mcode, series))
         log(f"    + {bn}  mcode {next_mcode}")
         next_mcode += 1
 
@@ -1466,6 +1511,12 @@ def write_thumbnail_arc(install_root: Path, thumb_entries: list, build_dir: Path
 
 def run_import(install_root: Path, songs: dict[str, SongAssets], selected: list[str], log,
                overwrite_existing: bool = False) -> None:
+    for bn in selected:
+        sa = songs.get(bn)
+        if sa and any(source_overlaps_install(Path(f).parent, install_root)
+                      for f in sa.ssq_files.values()):
+            log("\nNothing was imported.\n" + SAME_FOLDER_HELP)
+            return
     build_dir = Path(tempfile.mkdtemp(prefix="ssqimport_build_"))
     entries: list[str] = []
     thumb_entries: list[tuple[str, bytes]] = []
@@ -1803,6 +1854,10 @@ class App:
             self._load_source(Path(d))
 
     def _load_source(self, path: Path):
+        if path.is_dir() and source_overlaps_install(path, self.install_root):
+            self.log("\n" + SAME_FOLDER_HELP)
+            messagebox.showerror("Pick a different folder", SAME_FOLDER_HELP)
+            return
         self.source_label.configure(text=f"Scanning {path}...")
         self.root.update_idletasks()
         try:
