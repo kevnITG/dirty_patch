@@ -298,3 +298,61 @@ class TemplateSeries(Base):
         tool.write_musicdb_template(src, songs, install, self.log)
         text = (src / "musicdb.xml").read_text(encoding="utf-8")
         self.assertIn('<series __type="u8">22</series>', text)
+
+
+class FilepathInfo(Base):
+    def _fp(self, install):
+        return install / "prop" / "filepath.info"
+
+    def test_adding_a_line_keeps_line_endings_blank_lines_and_counts_by_one(self):
+        install = make_install(self.tmp / "game", [])
+        self._fp(install).write_bytes(b"#downcase_path 2\r\ndata/a.arc\r\n\r\ndata/b.arc\r\n")
+        added = synth.at.update_filepath_info(install, ["data/c.arc", "data/a.arc"])
+        self.assertEqual(added, 1)
+        self.assertEqual(self._fp(install).read_bytes(),
+                         b"#downcase_path 3\r\ndata/a.arc\r\n\r\ndata/b.arc\r\ndata/c.arc\r\n")
+
+    def test_nothing_to_add_leaves_the_file_byte_identical(self):
+        install = make_install(self.tmp / "game", [])
+        raw = b"#downcase_path 7\r\ndata/a.arc\r\n\r\n"
+        self._fp(install).write_bytes(raw)
+        self.assertEqual(synth.at.update_filepath_info(install, ["data/a.arc"]), 0)
+        self.assertEqual(self._fp(install).read_bytes(), raw)
+
+    def test_header_is_not_repaired_when_blank_lines_make_the_count_unclear(self):
+        install = make_install(self.tmp / "game", [])
+        raw = b"#downcase_path 2\ndata/a.arc\n\ndata/b.arc\n"
+        self._fp(install).write_bytes(raw)
+        self.assertFalse(synth.at.repair_filepath_info_header(install))
+        self.assertEqual(self._fp(install).read_bytes(), raw)
+
+    def test_plainly_wrong_header_is_repaired_keeping_line_endings(self):
+        install = make_install(self.tmp / "game", [])
+        self._fp(install).write_bytes(b"#downcase_path 9\r\ndata/a.arc\r\ndata/b.arc\r\n")
+        self.assertTrue(synth.at.repair_filepath_info_header(install))
+        self.assertEqual(self._fp(install).read_bytes(),
+                         b"#downcase_path 2\r\ndata/a.arc\r\ndata/b.arc\r\n")
+
+
+class SongListSize(Base):
+    def _big_blocks(self, n):
+        pad = "x" * 2000
+        return [music_block(f"b{i:03d}", 2000 + i, FOUR, title=pad) for i in range(n)]
+
+    def _grow(self, install):
+        src = self.src({"wxyz.ssq": make_ssq(SP4_IDS)},
+                       [music_block("wxyz", 5100, FOUR, title="y" * 300000)])
+        self.import_all(install, self.scan(src))
+        return synth.target_musicdb(install)
+
+    def test_unpatched_game_is_not_pushed_past_1mb(self):
+        install = make_install(self.tmp / "game", self._big_blocks(220), dll_supported=False)
+        before = (install / "data" / "arc" / "startup.arc").read_bytes()
+        self.assertLess(len(before), 1024 * 1024)
+        self._grow(install)
+        self.assertEqual((install / "data" / "arc" / "startup.arc").read_bytes(), before)
+        self.assertIn("STOPPED", self.logtext())
+
+    def test_modded_game_may_grow_past_1mb(self):
+        install = make_install(self.tmp / "game", self._big_blocks(220))
+        self.assertIn("wxyz", self._grow(install))

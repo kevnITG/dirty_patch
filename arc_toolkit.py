@@ -420,28 +420,45 @@ def write_combined_thumbnail_arc(install_root: Path, entries: list, out_dir: Pat
     return out
 
 
+def _split_keep_newline(raw: bytes):
+    """Lines of filepath.info plus the newline style the file already uses."""
+    nl = b"\r\n" if b"\r\n" in raw else b"\n"
+    text = raw.decode("utf-8", errors="replace")
+    return text.splitlines(), nl.decode("ascii"), raw.endswith((b"\n", b"\r"))
+
+
 def update_filepath_info(install_root: Path, new_lines: list,
                          backup_suffix: str = ".bak_preSpecialSSQImporter") -> int:
-
+    """Append the tool's own lines. Everything already in the file is kept as it
+    is (same line endings, blank lines untouched) and the count in the header
+    goes up by exactly the number of lines added."""
     fp = install_root / "prop" / "filepath.info"
     bak = fp.with_name(fp.name + backup_suffix)
     if not bak.exists() and fp.exists():
         shutil.copy(fp, bak)
-    text = fp.read_text(encoding="utf-8") if fp.exists() else ""
-    lines = text.splitlines()
+    raw = fp.read_bytes() if fp.exists() else b""
+    lines, nl, _ended = _split_keep_newline(raw)
     if not lines or not lines[0].startswith("#downcase_path"):
         raise RuntimeError(
             f"unexpected filepath.info format: first line is not `#downcase_path N` ({lines[:1]})")
     content = set(lines[1:])
-    added = 0
+    to_add = []
     for line in new_lines:
         if line not in content:
-            lines.append(line)
+            to_add.append(line)
             content.add(line)
-            added += 1
-    lines[0] = f"#downcase_path {len(lines) - 1}"
-    fp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return added
+    if not to_add:
+        return 0
+    try:
+        declared = int(lines[0].split()[1])
+    except (IndexError, ValueError):
+        declared = sum(1 for ln in lines[1:] if ln.strip())
+    while len(lines) > 1 and not lines[-1].strip():
+        lines.pop()
+    lines.extend(to_add)
+    lines[0] = f"#downcase_path {declared + len(to_add)}"
+    fp.write_bytes((nl.join(lines) + nl).encode("utf-8"))
+    return len(to_add)
 
 
 def read_filepath_info_header(install_root: Path):
@@ -460,6 +477,9 @@ def read_filepath_info_header(install_root: Path):
 
 def repair_filepath_info_header(install_root: Path,
                                 backup_suffix: str = ".bak_preSpecialSSQImporter") -> bool:
+    """Fix a header count that is plainly wrong. Only done when the file has no
+    blank lines, so there is no doubt what the count should be; line endings
+    and every other byte are kept."""
     state = read_filepath_info_header(install_root)
     if state is None:
         return False
@@ -467,12 +487,15 @@ def repair_filepath_info_header(install_root: Path,
     if declared == actual:
         return False
     fp = install_root / "prop" / "filepath.info"
+    raw = fp.read_bytes()
+    lines, nl, _ended = _split_keep_newline(raw)
+    if any(not ln.strip() for ln in lines[1:]):
+        return False
     bak = fp.with_name(fp.name + backup_suffix)
     if not bak.exists():
         shutil.copy(fp, bak)
-    lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
     lines[0] = f"#downcase_path {actual}"
-    fp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    fp.write_bytes((nl.join(lines) + nl).encode("utf-8"))
     return True
 
 

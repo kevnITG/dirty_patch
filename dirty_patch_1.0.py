@@ -591,6 +591,15 @@ def _replace_music_block(xml: str, basename: str, entry: str) -> tuple[str, bool
     return new_xml, bool(n)
 
 
+def _modded_dll_present(install_root: Path) -> bool:
+    try:
+        data = (install_root / "modules" / "gamemdx.dll").read_bytes()
+    except OSError:
+        return False
+    off = add_song.SSQ_ROUTING_TABLE_OFFSET
+    return data[off:off + 8] == add_song._SSQ_ROUTING_MARKER
+
+
 def patch_all_startup_variants(install_root: Path, new_entries: list[str], log,
                                overwrite: bool = False, difflv_updates: Optional[dict] = None) -> int:
     touched = 0
@@ -607,6 +616,7 @@ def patch_all_startup_variants(install_root: Path, new_entries: list[str], log,
             log(f"  WARN: {rel} has no embedded musicdb.xml, skipping")
             continue
         xml = files[mdb_name].decode("utf-8")
+        size_before = len(files[mdb_name])
         added_here = 0
         for entry in new_entries:
             m = re.search(r"<basename>([^<]+)</basename>", entry)
@@ -643,10 +653,18 @@ def patch_all_startup_variants(install_root: Path, new_entries: list[str], log,
             )
             continue
         if projected > add_song.MUSICDB_WARN_BYTES:
+            if size_before <= add_song.MUSICDB_WARN_BYTES and not _modded_dll_present(install_root):
+                log(
+                    f"  STOPPED: adding these songs would grow this game's song list "
+                    f"past 1 MB ({projected:,} bytes). A game without the modded "
+                    f"gamemdx.dll (C's version) crashes at boot when the list is that "
+                    f"big, and this game does not have it. {rel} was not changed. "
+                    f"Install that patch first, then import again."
+                )
+                continue
             log(
-                f"  note: {rel} musicdb is {projected:,} bytes, over the stock "
-                f"{add_song.MUSICDB_WARN_BYTES:,}-byte parse buffer — fine on an "
-                f"install with the song-count patch, a boot crash without it."
+                f"  note: {rel} song list is {projected:,} bytes, over the 1 MB a "
+                f"stock game can read. Fine with the modded gamemdx.dll."
             )
         bak = p.with_name(p.name + BACKUP_SUFFIX)
         if not bak.exists():
@@ -1645,6 +1663,10 @@ def run_import(install_root: Path, songs: dict[str, SongAssets], selected: list[
                 if add_song.repair_filepath_info_header(install_root, BACKUP_SUFFIX):
                     log(f"\n  repaired prop/filepath.info header ({state[0]} -> {state[1]}); "
                         f"a stale count here can hide songs from the wheel.")
+                else:
+                    log(f"\n  note: prop/filepath.info says {state[0]} line(s) but has "
+                        f"{state[1]}. It also has blank lines, so the right number isn't "
+                        f"certain and the file was left alone.")
         except Exception as e:
             log(f"  WARN: couldn't check prop/filepath.info header: {e}")
 
