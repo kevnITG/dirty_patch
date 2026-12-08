@@ -1,3 +1,5 @@
 __pycache__/
 *.pyc
 dirty_patch_error.log
+dirty_patch_env/
+dirty_patch_install.log

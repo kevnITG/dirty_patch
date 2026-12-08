@@ -42,12 +42,23 @@ thumbmod = None
 MIN_PYTHON = (3, 9)
 
 
+def console_python() -> str:
+    """The python.exe matching this interpreter (pythonw.exe can't show pip output)."""
+    exe = Path(sys.executable)
+    if exe.name.lower() == "pythonw.exe" and exe.with_name("python.exe").is_file():
+        exe = exe.with_name("python.exe")
+    return str(exe)
+
+
 def check_environment() -> Optional[str]:
     if sys.version_info < MIN_PYTHON:
         return (
-            f"This tool needs Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]} or newer.\n\n"
-            f"You're running {sys.version.split()[0]} from:\n  {sys.executable}\n\n"
-            "Install a newer Python from https://www.python.org/downloads/"
+            f"This Python is too old for dirty patch.\n\n"
+            f"Found Python {sys.version.split()[0]} at:\n  {sys.executable}\n"
+            f"dirty patch needs Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]} or newer.\n\n"
+            "What to do: install the current Python from "
+            "https://www.python.org/downloads/ (tick \"Add python.exe to PATH\"), "
+            "then double-click dirty_patch_1.0.bat again."
         )
 
     missing = []
@@ -57,11 +68,18 @@ def check_environment() -> Optional[str]:
         except ImportError:
             missing.append(package)
     if missing:
+        reqs = script_dir() / "requirements.txt"
         return (
-            "Missing required package(s): " + ", ".join(missing) + "\n\n"
-            "Install them with:\n"
-            f'  "{sys.executable}" -m pip install ' + " ".join(missing) + "\n\n"
-            "(py7zr is also needed if you want to import straight from a .7z)"
+            "dirty patch can't start: the Python "
+            + ("library " if len(missing) == 1 else "libraries ")
+            + " and ".join(missing) + (" is" if len(missing) == 1 else " are")
+            + " missing.\n(numpy and Pillow are used to read and write the game's "
+            "image and chart files.)\n\n"
+            "What to do: close this and double-click dirty_patch_1.0.bat. It installs "
+            "them for you, once, into a private folder next to the tool.\n\n"
+            "Or, to install them into this Python yourself, paste this into a "
+            "Command Prompt:\n"
+            f'  "{console_python()}" -m pip install -r "{reqs}"'
         )
 
     toolkit = script_dir() / "arc_toolkit.py"
@@ -208,14 +226,201 @@ def sanitize_entry(entry_xml: str, known_tags: set, difflv: list[int]) -> tuple[
     return "<music>" + "".join(kept) + "</music>", dropped, added
 
 
+# --------------------------------------------------------------------------
+# .ssq chunk handling
+#
+# An .ssq is a run of chunks, each `u32 length (header included), u16 type,
+# u16 param, ...`, ended by a zero length. Type 1 is the tempo map, type 3 a
+# step chart whose param is the chart id (see SP_/DP_CHART_TYPES). Every other
+# chunk type is treated as part of the song's timing/presentation. Two files
+# whose non-step chunks are byte-identical can share step charts freely: a
+# chart moved from one into the other plays exactly the same.
+# --------------------------------------------------------------------------
+
+SSQ_STEP_CHUNK = 3
+
+
+def ssq_chunks(data: bytes) -> Optional[list]:
+    """[(type, param, start, end)] or None if the bytes don't parse as an ssq."""
+    out = []
+    off = 0
+    while off + 12 <= len(data):
+        length = struct.unpack_from("<I", data, off)[0]
+        if length == 0:
+            return out or None
+        if length < 12 or length > len(data) - off:
+            return None
+        ctype, param = struct.unpack_from("<HH", data, off + 4)
+        out.append((ctype, param, off, off + length))
+        off += length
+    return out or None
+
+
+def ssq_timing_key(data: bytes) -> Optional[bytes]:
+    """All non-step chunks concatenated; equal keys mean charts are interchangeable."""
+    chunks = ssq_chunks(data)
+    if chunks is None:
+        return None
+    return b"".join(data[s:e] for t, _p, s, e in chunks if t != SSQ_STEP_CHUNK)
+
+
+def ssq_step_chunks(data: bytes) -> dict:
+    chunks = ssq_chunks(data) or []
+    out = {}
+    for t, p, s, e in chunks:
+        if t == SSQ_STEP_CHUNK:
+            out.setdefault(p, data[s:e])
+    return out
+
+
+def ssq_with_steps(base: bytes, steps: dict) -> bytes:
+    """`base` with its step chunks replaced/extended from `steps` {chart_id: raw chunk}.
+
+    Everything else in `base` (chunk order, other chunks, anything after the
+    terminator) is kept byte for byte. Charts not already in `base` go right
+    after its last step chunk.
+    """
+    chunks = ssq_chunks(base)
+    if chunks is None:
+        raise ValueError("not an ssq")
+    pending = dict(steps)
+    out = bytearray()
+    last_step_end = None
+    pos = 0
+    for t, p, s, e in chunks:
+        out += base[pos:s]
+        if t == SSQ_STEP_CHUNK and p in pending:
+            out += pending.pop(p)
+        else:
+            out += base[s:e]
+        if t == SSQ_STEP_CHUNK:
+            last_step_end = len(out)
+        pos = e
+    insert_at = last_step_end if last_step_end is not None else len(out)
+    extra = b"".join(pending[k] for k in sorted(pending))
+    out = out[:insert_at] + extra + out[insert_at:]
+    out += base[pos:]
+    return bytes(out)
+
+
+def _rel(p: Path, root: Path) -> str:
+    try:
+        return str(p.relative_to(root))
+    except ValueError:
+        return str(p)
+
+
+def consolidate_ssq(base: str, cands: list, root: Path, workdir_fn, log) -> dict:
+    """Turn every .ssq found for one song into the {tier: path} set to import.
+
+    A song's charts can arrive split over several files: per-difficulty or
+    per-play-style tier files, or the same name in two folders (an older
+    pack plus an update that only carries a new chart). Previously the last
+    file seen for a name silently won and tier files were always kept apart,
+    so charts went missing or were unreachable unless gamemdx.dll could be
+    patched. Now:
+      * byte-identical duplicates collapse to one;
+      * if every file shares the same timing, all charts are combined into a
+        single plain <base>.ssq (no routing needed);
+      * otherwise each tier keeps its own file; same-tier duplicates are
+        combined when their timing matches, else the one with more charts is
+        kept and the other is reported.
+    """
+    uniq: list = []
+    seen: dict = {}
+    for tier, p in sorted(cands, key=lambda tp: (tp[0] is not None, tp[0] or 0, str(tp[1]).lower())):
+        try:
+            data = p.read_bytes()
+        except OSError as e:
+            log(f"  WARN: couldn't read {_rel(p, root)}: {e}")
+            continue
+        if data in seen:
+            continue
+        seen[data] = p
+        uniq.append((tier, p, data))
+    if not uniq:
+        return {}
+
+    def combine(items, out_name):
+        primary = items[0][2]
+        steps: dict = {}
+        origin: dict = {}
+        for tier, p, data in items:
+            for cid, raw in ssq_step_chunks(data).items():
+                if cid not in steps:
+                    steps[cid] = raw
+                    origin[cid] = p
+                elif steps[cid] != raw:
+                    log(f"  note: {base}: chart 0x{cid:04x} appears in more than one file "
+                        f"with different data; keeping the copy from {_rel(origin[cid], root)}")
+        merged = ssq_with_steps(primary, steps)
+        dst = workdir_fn() / out_name
+        dst.write_bytes(merged)
+        return dst
+
+    if len(uniq) == 1:
+        tier, p, _ = uniq[0]
+        return {tier: p}
+
+    keys = {ssq_timing_key(d) for _t, _p, d in uniq}
+    if None not in keys and len(keys) == 1:
+        dst = combine(uniq, f"{base}.ssq")
+        names = ", ".join(_rel(p, root) for _t, p, _d in uniq)
+        log(f"  {base}: {len(uniq)} .ssq files share the same timing ({names}); "
+            f"combined into one {base}.ssq")
+        return {None: dst}
+
+    out: dict = {}
+    by_tier: dict = {}
+    for tier, p, data in uniq:
+        by_tier.setdefault(tier, []).append((tier, p, data))
+    for tier, items in by_tier.items():
+        if len(items) == 1:
+            out[tier] = items[0][1]
+            continue
+        name = f"{base}.ssq" if tier is None else f"{base}_{tier}.ssq"
+        tkeys = {ssq_timing_key(d) for _t, _p, d in items}
+        if None not in tkeys and len(tkeys) == 1:
+            out[tier] = combine(items, name)
+            log(f"  {base}: {len(items)} copies of {name} found; combined their charts")
+        else:
+            items.sort(key=lambda it: -len(ssq_step_chunks(it[2])))
+            out[tier] = items[0][1]
+            for _t, p, _d in items[1:]:
+                log(f"  WARN: {base}: {_rel(p, root)} has different timing from "
+                    f"{_rel(items[0][1], root)} and can't be combined with it; using "
+                    f"the latter (more charts). Remove one of them if that's wrong.")
+    return out
+
+
+def _set_asset(songs: dict, base: str, attr: str, p: Path, root: Path, log) -> None:
+    """Record an audio/jacket file; say so when a second, different copy turns up."""
+    sa = songs.setdefault(base, SongAssets())
+    prev = getattr(sa, attr)
+    if prev is not None:
+        try:
+            same = prev.read_bytes() == p.read_bytes()
+        except OSError:
+            same = False
+        if not same:
+            log(f"  WARN: {base}: two different {p.suffix} files found, "
+                f"{_rel(prev, root)} and {_rel(p, root)}; using the first. "
+                f"Remove the one you don't want if that's wrong.")
+        return
+    setattr(sa, attr, p)
+
+
 def scan_source(root: Path, log) -> dict[str, SongAssets]:
     songs: dict[str, SongAssets] = {}
     startup_arcs: list[Path] = []
     loose_musicdbs: list[Path] = []
     source_dlls: list[Path] = []
+    ssq_cands: dict[str, list] = {}
+    odd_ssq: list[Path] = []
 
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for fn in filenames:
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for fn in sorted(filenames):
             p = Path(dirpath) / fn
             low = fn.lower()
             if low == "startup.arc":
@@ -227,19 +432,36 @@ def scan_source(root: Path, log) -> dict[str, SongAssets]:
             elif low.endswith(".ssq"):
                 m = SSQ_STEM_RE.match(p.stem)
                 if not m:
+                    odd_ssq.append(p)
                     continue
                 base = m.group("base").lower()
                 tier = int(m.group("tier")) if m.group("tier") else None
-                songs.setdefault(base, SongAssets()).ssq_files[tier] = p
+                ssq_cands.setdefault(base, []).append((tier, p))
             elif low.endswith(".xsb"):
-                base = p.stem.lower()
-                songs.setdefault(base, SongAssets()).xsb = p
+                _set_asset(songs, p.stem.lower(), "xsb", p, root, log)
             elif low.endswith(".xwb"):
-                base = p.stem.lower()
-                songs.setdefault(base, SongAssets()).xwb = p
+                _set_asset(songs, p.stem.lower(), "xwb", p, root, log)
             elif low.endswith("_jk.arc"):
-                base = fn[: -len("_jk.arc")].lower()
-                songs.setdefault(base, SongAssets()).jacket_arc = p
+                _set_asset(songs, fn[: -len("_jk.arc")].lower(), "jacket_arc", p, root, log)
+
+    if odd_ssq:
+        shown = ", ".join(_rel(p, root) for p in odd_ssq[:8])
+        more = f" (+{len(odd_ssq) - 8} more)" if len(odd_ssq) > 8 else ""
+        log(f"  WARN: ignored {len(odd_ssq)} .ssq file(s) whose names aren't "
+            f"<basename>.ssq or <basename>_1..5.ssq: {shown}{more}. Rename them "
+            f"to that pattern if they hold charts you want imported.")
+
+    workdir: list = []
+
+    def workdir_fn() -> Path:
+        if not workdir:
+            workdir.append(Path(tempfile.mkdtemp(prefix="ssqimport_merged_")))
+        return workdir[0]
+
+    for base, cands in ssq_cands.items():
+        files = consolidate_ssq(base, cands, root, workdir_fn, log)
+        if files:
+            songs.setdefault(base, SongAssets()).ssq_files = files
 
     musicdb_blocks: dict[str, str] = {}
     for arc_path in startup_arcs:
@@ -278,6 +500,10 @@ def scan_source(root: Path, log) -> dict[str, SongAssets]:
     for bn, sa in songs.items():
         sa.entry_xml = musicdb_blocks.get(bn)
         sa.source_route = source_routes.get(bn)
+        if sa.source_route is not None and not sa.tiers:
+            # its tier files were combined into one plain .ssq, so the source
+            # install's per-difficulty routing no longer applies
+            sa.source_route = None
 
     songs = {bn: sa for bn, sa in songs.items() if sa.ssq_files}
     return songs
@@ -294,10 +520,14 @@ def extract_archive(path: Path, log) -> Path:
             import py7zr
         except ImportError:
             raise RuntimeError(
-                "This source is a .7z archive but the 'py7zr' package isn't "
-                "installed.\n\nInstall it with:\n    pip install py7zr\n\n"
-                "...or extract the archive yourself and pick the extracted "
-                "folder instead."
+                "This tool can't open .7z files by itself (that needs an extra, "
+                "optional library called py7zr, which isn't installed).\n\n"
+                "What to do: extract the .7z first (in Windows 11, right-click it "
+                "and choose \"Extract All\"; or use 7-Zip), then click "
+                "\"raw ssq/xsb etc.\" and pick the extracted folder.\n\n"
+                "Or, to let the tool open .7z files directly, paste this into a "
+                "Command Prompt once and restart the tool:\n"
+                f'  "{console_python()}" -m pip install py7zr'
             )
         with py7zr.SevenZipFile(path, mode="r") as z:
             z.extractall(path=tmp)
@@ -362,7 +592,7 @@ def _replace_music_block(xml: str, basename: str, entry: str) -> tuple[str, bool
 
 
 def patch_all_startup_variants(install_root: Path, new_entries: list[str], log,
-                               overwrite: bool = False) -> int:
+                               overwrite: bool = False, difflv_updates: Optional[dict] = None) -> int:
     touched = 0
     for rel in STARTUP_ARC_VARIANTS:
         p = install_root / rel
@@ -395,6 +625,11 @@ def patch_all_startup_variants(install_root: Path, new_entries: list[str], log,
             head, sep, tail = xml.rpartition("</mdb>")
             xml = head + flat + sep + tail
             added_here += 1
+        for bn, slots in (difflv_updates or {}).items():
+            xml, changed = apply_difflv_update(xml, bn, slots)
+            if changed:
+                log(f"  {rel}: '{bn}' diffLv updated for the added chart(s)")
+                added_here += 1
         if added_here == 0:
             log(f"  {rel}: no new entries needed (already present)")
             continue
@@ -420,13 +655,13 @@ def patch_all_startup_variants(install_root: Path, new_entries: list[str], log,
         files[mdb_name] = xml.encode("utf-8")
         out = add_song._pack_arc_like(files, order, raw_set, flag4, magic)
         p.write_bytes(out)
-        log(f"  {rel}: +{added_here} song(s) ({len(src):,} -> {len(out):,} bytes)")
+        log(f"  {rel}: {added_here} musicdb change(s) ({len(src):,} -> {len(out):,} bytes)")
         touched += 1
     return touched
 
 
 def sync_loose_musicdb(install_root: Path, new_entries: list[str], log,
-                       overwrite: bool = False) -> None:
+                       overwrite: bool = False, difflv_updates: Optional[dict] = None) -> None:
     p = install_root / "data" / "gamedata" / "musicdb.xml"
     if not p.is_file():
         return
@@ -447,6 +682,9 @@ def sync_loose_musicdb(install_root: Path, new_entries: list[str], log,
         head, sep, tail = text.rpartition("</mdb>")
         text = head + flat + sep + tail
         changed = True
+    for bn, slots in (difflv_updates or {}).items():
+        text, ch = apply_difflv_update(text, bn, slots)
+        changed = changed or ch
     if changed:
         bak = p.with_name(p.name + BACKUP_SUFFIX)
         if not bak.exists():
@@ -653,6 +891,24 @@ def synthesize_entry(bn: str, sa: SongAssets, mcode: int) -> str:
     return "<music>" + "".join(parts) + "</music>"
 
 
+MISSING_INFO_HELP = """
+{n} song(s) in this folder have step files but no song info, so they will be skipped.
+
+Why: a step file (.ssq) only holds the arrows. The title, artist, BPM and level
+numbers live in a separate file, and the game only lists songs it has that info for.
+
+To import them with the correct titles, put ONE of these files anywhere inside the
+folder you picked, then pick the folder again:
+  - startup.arc  from the game or pack these songs came from (it is in data\\arc)
+  - musicdb.xml  that has an entry for each of these songs
+Whoever gave you the songs should have one of these; ask them for it.
+
+Can't get either? Click 'Write musicdb template'. It makes a musicdb.xml in this
+folder with the levels and BPM filled in from the charts, and the file name as the
+title. Open it in Notepad, type the real title and artist, save, pick the folder again.
+"""
+
+
 def write_musicdb_template(source_root: Path, songs: dict, install_root: Path, log) -> Optional[Path]:
     """Write a musicdb.xml into the source folder for every song missing metadata.
 
@@ -688,11 +944,25 @@ def write_musicdb_template(source_root: Path, songs: dict, install_root: Path, l
         log(f"    + {bn}  mcode {next_mcode}")
         next_mcode += 1
 
-    dst.write_text('<?xml version="1.0" encoding="UTF-8"?><mdb>\r\n'
-                   + "".join(blocks) + "</mdb>", encoding="utf-8")
-    log(f"  wrote {dst} with {len(blocks)} entry template(s).")
-    log("  Edit the <title>, <artist> and <diffLv> values, then re-scan this "
-        "folder and the songs will import.")
+    existing_text = None
+    if dst.exists():
+        existing_text = dst.read_text(encoding="utf-8", errors="replace")
+        if "</mdb>" not in existing_text:
+            existing_text = None
+    if existing_text is not None:
+        # keep the entries already in this file: the songs they describe
+        # would otherwise lose their metadata on the next scan
+        head, sep, tail = existing_text.rpartition("</mdb>")
+        dst.write_text(head + "".join(blocks) + sep + tail, encoding="utf-8")
+        log(f"  added {len(blocks)} entry template(s) to the existing {dst}.")
+    else:
+        dst.write_text('<?xml version="1.0" encoding="UTF-8"?><mdb>\r\n'
+                       + "".join(blocks) + "</mdb>", encoding="utf-8")
+        log(f"  wrote {dst} with {len(blocks)} entry template(s).")
+    log("  Open it in Notepad. Each song is one <music>...</music> block; the title "
+        "and artist are just the file name for now. Type the real title between "
+        "<title> and </title> and the artist between <artist> and </artist>, save, "
+        "then pick this folder again and the songs will import.")
     log("  Note: mcodes are allocated in the 90000 range to avoid colliding "
         "with official ones; they are not official values.")
     return dst
@@ -793,6 +1063,230 @@ def resolve_routing(bn: str, sa: SongAssets, log) -> tuple[Optional[bytes], list
         log(f"  routing: {route.hex(' ')} (chosen by reading which chart each "
             f"supplied .ssq actually contains)")
     return route, problems
+
+
+def _slot_of_chart(cid: int) -> Optional[tuple]:
+    """chart id -> (difficulty index 0..4, diffLv slot 0..9)."""
+    for i in range(5):
+        if add_song.SP_CHART_TYPES[i] == cid:
+            return i, i
+        if add_song.DP_CHART_TYPES[i] == cid:
+            return i, 5 + i
+    return None
+
+
+def _chart_label(cid: int) -> str:
+    s = _slot_of_chart(cid)
+    if s is None:
+        return f"chart 0x{cid:04x}"
+    i, slot = s
+    return SP_SLOT_NAMES[i] + ("-DP" if slot >= 5 else "")
+
+
+def merge_new_charts(install_root: Path, bn: str, sa: SongAssets, target_routes: dict,
+                     log) -> Optional[dict]:
+    """Add the charts the source has and the installed song lacks, nothing else.
+
+    For a song that is already in the target (and Overwrite is off). The
+    installed charts, audio, jacket and musicdb fields are left as they are;
+    each missing chart is spliced into the installed .ssq its difficulty is
+    routed to when the timing matches, otherwise written as its own tier file
+    with that one difficulty re-routed in gamemdx.dll. Returns None when
+    there is nothing to add or it can't be done safely (reason is logged),
+    else {"difflv": {slot: level}}. Files and the DLL are written here.
+    """
+    ssq_dir = install_root / "data" / "mdb_apx" / "ssq"
+    dll_path = install_root / "modules" / "gamemdx.dll"
+    routing_ok = bool(target_routes)
+
+    tfiles: dict = {}
+    for tier in (None, 1, 2, 3, 4, 5):
+        f = ssq_dir / (f"{bn}.ssq" if tier is None else f"{bn}_{tier}.ssq")
+        if f.is_file():
+            tfiles[tier] = f.read_bytes()
+
+    route = target_routes.get(bn)
+    nibs = add_song.decode_routing_nibbles(route[1]) if route else [0] * 6
+    new_nibs = list(nibs)
+
+    def file_for_slot(i):
+        return None if new_nibs[i] == 0 else new_nibs[i]
+
+    if routing_ok:
+        served = set()
+        for i in range(5):
+            data = tfiles.get(file_for_slot(i))
+            if data is not None:
+                served |= set(ssq_step_chunks(data)) & {add_song.SP_CHART_TYPES[i],
+                                                       add_song.DP_CHART_TYPES[i]}
+    else:
+        # no readable routing table: count a chart as present if any file has it
+        served = set()
+        for data in tfiles.values():
+            served |= set(ssq_step_chunks(data))
+
+    src_files = []
+    for tier, p in sorted(sa.ssq_files.items(), key=lambda kv: (kv[0] is not None, kv[0] or 0)):
+        data = p.read_bytes()
+        src_files.append((tier, data, ssq_step_chunks(data)))
+
+    new_by_slot: dict = {}
+    for _tier, data, steps in src_files:
+        for cid, raw in steps.items():
+            s = _slot_of_chart(cid)
+            if s is None or cid in served:
+                continue
+            i = s[0]
+            new_by_slot.setdefault(i, {})
+            if cid not in new_by_slot[i]:
+                new_by_slot[i][cid] = (raw, data)
+
+    if not new_by_slot:
+        log(f"  SKIP: '{bn}' is already in the target and already has every chart this "
+            f"source has for it. Nothing to add. (Tick 'Overwrite songs already in the "
+            f"target' to replace its files with the source's.)")
+        return None
+    already = sorted({cid for _t, _d, steps in src_files for cid in steps if cid in served})
+    if already:
+        log(f"  keeping the installed {', '.join(_chart_label(c) for c in already)} as they "
+            f"are (tick 'Overwrite songs already in the target' to replace them)")
+
+    writes: dict = {}        # tier -> new bytes
+    added: list = []
+    refused: list = []
+    for i in sorted(new_by_slot):
+        charts = new_by_slot[i]
+        # all charts for one difficulty come from the same source timing?
+        timings = {ssq_timing_key(d) for _raw, d in charts.values()}
+        if None in timings or len(timings) != 1:
+            refused.append((i, "its singles and doubles charts have different timing"))
+            continue
+        timing = timings.pop()
+        src_data = next(iter(charts.values()))[1]
+        steps = {cid: raw for cid, (raw, _d) in charts.items()}
+
+        def current(t):
+            return writes.get(t, tfiles.get(t))
+
+        cur_t = file_for_slot(i)
+        cur = current(cur_t)
+        if cur is not None and ssq_timing_key(cur) == timing:
+            writes[cur_t] = ssq_with_steps(cur, steps)
+            added += list(steps)
+            continue
+        if cur is not None and set(ssq_step_chunks(cur)) & {add_song.SP_CHART_TYPES[i],
+                                                           add_song.DP_CHART_TYPES[i]}:
+            cur_name = f"{bn}.ssq" if cur_t is None else f"{bn}_{cur_t}.ssq"
+            refused.append((i, f"{cur_name} already holds "
+                               f"the other play style for it with different timing, and one "
+                               f"difficulty can only read one file"))
+            continue
+        # needs a file of its own (or one with matching timing) and a route to it
+        dest = _UNSET = object()
+        for t in (None, 1, 2, 3, 4, 5):
+            d = current(t)
+            if d is not None and ssq_timing_key(d) == timing:
+                dest = t
+                break
+        if dest is _UNSET:
+            if current(None) is None and cur_t is None:
+                dest = None   # slot already reads the plain file, which doesn't exist yet
+            else:
+                free = [t for t in [i + 1] + [1, 2, 3, 4, 5] if current(t) is None]
+                if not free:
+                    refused.append((i, "all five tier files are already in use"))
+                    continue
+                dest = free[0]
+        if (0 if dest is None else dest) != new_nibs[i] and not routing_ok:
+            refused.append((i, "it needs its own .ssq (different timing) and this "
+                               "gamemdx.dll has no routing table this tool can update"))
+            continue
+        if (0 if dest is None else dest) != new_nibs[i] and len(bn) > 5:
+            refused.append((i, "it needs a routing entry, and names longer than 5 "
+                               "characters can't have one"))
+            continue
+        base_bytes = current(dest)
+        writes[dest] = ssq_with_steps(base_bytes, steps) if base_bytes is not None else src_data
+        new_nibs[i] = 0 if dest is None else dest
+        added += list(steps)
+
+    for i, why in refused:
+        log(f"  WARN: can't add {SP_SLOT_NAMES[i]} to '{bn}': {why}. Left unchanged.")
+    if not writes:
+        return None
+
+    if new_nibs != nibs:
+        new_route = add_song.encode_routing_nibbles(new_nibs)
+        log(f"  routing: {(route[1] if route else bytes(3)).hex(' ')} -> {new_route.hex(' ')} "
+            f"(only the difficulties that got a chart of their own change)")
+        if not patch_routing_table_safe(dll_path, [(bn, new_route)], log):
+            log(f"  Nothing was changed for '{bn}'.")
+            return None
+
+    ssq_dir.mkdir(parents=True, exist_ok=True)
+    for tier, data in writes.items():
+        name = f"{bn}.ssq" if tier is None else f"{bn}_{tier}.ssq"
+        dst = ssq_dir / name
+        _backup_once(dst, log)
+        dst.write_bytes(data)
+        log(f"    {'updated' if tier in tfiles else '+'} data/mdb_apx/ssq/{name} "
+            f"({len(data):,} B)")
+
+    tdiff_src = parse_difflv(sa.entry_xml) if sa.entry_xml else [0] * 10
+    difflv: dict = {}
+    for cid in added:
+        _i, slot = _slot_of_chart(cid)
+        lvl = tdiff_src[slot]
+        if not lvl:
+            lvl = 1
+            log(f"  note: the source has no level for {_chart_label(cid)}; set to 1. "
+                f"Edit diffLv in musicdb.xml if you want the real number shown.")
+        difflv[slot] = lvl
+    log(f"  added {', '.join(_chart_label(c) for c in added)} to '{bn}'; its other "
+        f"charts, audio, jacket and musicdb fields were left untouched")
+    return {"difflv": difflv}
+
+
+def apply_difflv_update(xml: str, bn: str, slots: dict) -> tuple[str, bool]:
+    """Set diffLv[slot]=level (only where it is 0) and open limited_ary for those slots."""
+    pattern = re.compile(
+        r"<music>(?:(?!</music>).)*?<basename>" + re.escape(bn) + r"</basename>.*?</music>",
+        re.DOTALL)
+    m = pattern.search(xml)
+    if not m:
+        return xml, False
+    block = m.group(0)
+
+    def edit_array(blk, tag, fn):
+        am = re.search(r"(<" + tag + r"[^>]*>)([^<]*)(</" + tag + r">)", blk)
+        if not am:
+            return blk
+        vals = am.group(2).split()
+        vals = (vals + ["0"] * 10)[:10] if tag == "diffLv" else (vals + ["-1"] * 10)[:10]
+        vals = fn(vals)
+        return blk[:am.start()] + am.group(1) + " ".join(vals) + am.group(3) + blk[am.end():]
+
+    def set_levels(vals):
+        for slot, lvl in slots.items():
+            try:
+                cur = int(vals[slot])
+            except ValueError:
+                cur = 0
+            if cur == 0:
+                vals[slot] = str(lvl)
+        return vals
+
+    def open_limited(vals):
+        for slot in slots:
+            if vals[slot].strip() == "-1":
+                vals[slot] = "0"
+        return vals
+
+    new_block = edit_array(block, "diffLv", set_levels)
+    new_block = edit_array(new_block, "limited_ary", open_limited)
+    if new_block == block:
+        return xml, False
+    return xml[:m.start()] + new_block + xml[m.end():], True
 
 
 def _target_thumbnail_ids(install_root: Path) -> set:
@@ -989,25 +1483,32 @@ def run_import(install_root: Path, songs: dict[str, SongAssets], selected: list[
     except Exception:
         target_routes = {}
     selected = list(dict.fromkeys(selected))
+    difflv_updates: dict = {}
+    merged = 0
 
     try:
         for bn in selected:
             sa = songs[bn]
             log(f"[{bn}] importing...")
-            if not sa.entry_xml:
-                log(f"  SKIP: no musicdb entry found in source for '{bn}'. Click "
-                    f"'Write musicdb template' to generate one (title/artist/levels "
-                    f"pre-filled for you to edit), then re-scan this folder.")
-                skipped += 1
+            if bn in existing_bn and not overwrite_existing:
+                # Already installed: add only the charts it is missing (e.g. a
+                # newly added Challenge) instead of skipping or overwriting.
+                try:
+                    res = merge_new_charts(install_root, bn, sa, target_routes, log)
+                except Exception as e:
+                    log(f"  ERROR adding charts to '{bn}': {e}. Nothing else was changed for it.")
+                    res = None
+                if res is None:
+                    skipped += 1
+                else:
+                    difflv_updates[bn] = res["difflv"]
+                    merged += 1
                 continue
 
-            if bn in existing_bn and not overwrite_existing:
-                log(
-                    f"  SKIP: '{bn}' is already in the target musicdb. Importing "
-                    f"it would overwrite that song's chart, audio and jacket. "
-                    f"Tick 'Overwrite songs already in the target' if that's what "
-                    f"you want."
-                )
+            if not sa.entry_xml:
+                log(f"  SKIP '{bn}': the folder you picked has its step files but no "
+                    f"song info (title, artist, levels), and the game only lists songs "
+                    f"it has info for. See the note above the song list for how to add it.")
                 skipped += 1
                 continue
 
@@ -1053,12 +1554,14 @@ def run_import(install_root: Path, songs: dict[str, SongAssets], selected: list[
                         f"no tier files)")
                 routing_entries.append((bn, route))
 
-        if entries:
+        if entries or difflv_updates:
             log("\nPatching startup.arc (all variants on disk)...")
-            n = patch_all_startup_variants(install_root, entries, log, overwrite_existing)
+            n = patch_all_startup_variants(install_root, entries, log, overwrite_existing,
+                                           difflv_updates)
             log(f"  patched {n} startup.arc variant(s)")
             try:
-                sync_loose_musicdb(install_root, entries, log, overwrite_existing)
+                sync_loose_musicdb(install_root, entries, log, overwrite_existing,
+                                   difflv_updates)
             except Exception as e:
                 log(f"  (non-critical) failed to sync loose musicdb.xml: {e}")
 
@@ -1095,6 +1598,7 @@ def run_import(install_root: Path, songs: dict[str, SongAssets], selected: list[
             log(f"  WARN: couldn't check prop/filepath.info header: {e}")
 
         log(f"\nDone. Imported {len(entries)}/{len(selected)} song(s)"
+            + (f", added charts to {merged} installed song(s)" if merged else "")
             + (f", skipped {skipped}." if skipped else ".")
             + " Restart the game to see them.")
     finally:
@@ -1312,15 +1816,14 @@ class App:
             return
         self.songs = songs
         self.source_root = root
+        self.source_is_archive = path.is_file()
         self.checked = {bn: False for bn in songs}
         self.filter_var.set("")
         n_missing = sum(1 for sa in songs.values() if not sa.entry_xml)
-        extra = f", {n_missing} without musicdb data" if n_missing else ""
+        extra = f", {n_missing} missing song info" if n_missing else ""
         self.source_label.configure(text=f"{path}  ({len(songs)} song(s) found{extra})")
         if n_missing:
-            self.log(f"\n{n_missing} song(s) here have charts but no musicdb entry, so they "
-                     f"cannot be imported yet. Click 'Write musicdb template' to generate "
-                     f"one with the levels and BPM already filled in from the charts.")
+            self.log(MISSING_INFO_HELP.format(n=n_missing))
         self._populate_tree()
 
     def _write_template(self):
@@ -1328,7 +1831,7 @@ class App:
             messagebox.showinfo("No source loaded", "Pick a source folder or archive first.")
             return
         root = getattr(self, "source_root", None)
-        if root is None or not Path(root).is_dir():
+        if root is None or not Path(root).is_dir() or getattr(self, "source_is_archive", False):
             messagebox.showinfo("No source folder",
                                 "The template is written next to the source files, so this "
                                 "needs a folder source rather than an archive.")
@@ -1342,8 +1845,12 @@ class App:
         if dst:
             messagebox.showinfo(
                 "musicdb template written",
-                f"Wrote:\n{dst}\n\nEdit the <title>, <artist> and <diffLv> values, then "
-                f"re-scan this folder. The songs will then import normally.")
+                f"Wrote:\n{dst}\n\n"
+                f"Open it in Notepad. Each song is one <music>...</music> block. Right now "
+                f"the title and artist are just the file name. Type the real name between "
+                f"<title> and </title>, the artist between <artist> and </artist>, and save. "
+                f"Levels and BPM were read from the charts; change <diffLv> only if a level "
+                f"is wrong.\n\nThen pick this folder again and the songs will import.")
             self._load_source(Path(root))
 
     def _visible_basenames(self) -> list[str]:
@@ -1373,7 +1880,7 @@ class App:
                 return f"BROKEN — re-import ({len(problems)})"
             return f"partial — {len(problems)} issue(s)"
         if bn in self.existing_basenames:
-            return "already in target"
+            return "in target (adds only missing charts)"
         return "new"
 
     def _report_target_problems(self):
@@ -1404,7 +1911,7 @@ class App:
         for bn in visible:
             sa = self.songs[bn]
             title_m = re.search(r"<title>([^<]*)</title>", sa.entry_xml or "")
-            title = title_m.group(1) if title_m else "(no musicdb entry found — will be skipped)"
+            title = title_m.group(1) if title_m else "(no song info in this folder, will be skipped)"
             tiers = ",".join(str(t) for t in sa.tiers) if sa.tiers else ("bare" if sa.has_bare else "-")
             audio = "yes" if (sa.xsb and sa.xwb) else "no"
             jacket = "yes" if sa.jacket_arc else "no"
@@ -1537,7 +2044,11 @@ def main():
     try:
         root = tk.Tk()
     except Exception:
-        print("FATAL: could not start the GUI (Tkinter failed to initialize).")
+        print("dirty patch can't open its window: Python's window toolkit "
+              "(tcl/tk) failed to start.\n"
+              "What to do: open 'Add or remove programs', find Python, click "
+              "Modify, tick 'tcl/tk and IDLE', finish, then run "
+              "dirty_patch_1.0.bat again.\n\nTechnical details:")
         traceback.print_exc()
         try:
             input("\nPress Enter to close...")
