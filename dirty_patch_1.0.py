@@ -1794,9 +1794,15 @@ class App:
             "status": "Status",
         }
         widths = {"import": 60, "basename": 80, "title": 260, "tiers": 90, "audio": 60, "jacket": 60, "status": 190}
+        self._tree_columns = columns
+        self._tree_headers = headers
+        self.sort_col = "basename"
+        self.sort_desc = False
         for col in columns:
-            self.tree.heading(col, text=headers[col])
+            self.tree.heading(col, text=headers[col],
+                              command=lambda c=col: self._sort_by(c))
             self.tree.column(col, width=widths[col], anchor="w")
+        self._show_sort_arrow()
         vsb = ttk.Scrollbar(list_frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=vsb.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -2006,9 +2012,26 @@ class App:
                 self.log(f"  [{bn}] " + "; ".join(partial[bn]))
         self.log("=== end of report ===")
 
+    def _sort_by(self, col: str):
+        """Click a column heading to sort by it; click again to reverse."""
+        if col == self.sort_col:
+            self.sort_desc = not self.sort_desc
+        else:
+            self.sort_col, self.sort_desc = col, False
+        self._show_sort_arrow()
+        self._populate_tree()
+
+    def _show_sort_arrow(self):
+        for col in self._tree_columns:
+            arrow = ""
+            if col == self.sort_col:
+                arrow = "  \u25BC" if self.sort_desc else "  \u25B2"
+            self.tree.heading(col, text=self._tree_headers[col] + arrow)
+
     def _populate_tree(self):
         self.tree.delete(*self.tree.get_children())
         visible = self._visible_basenames()
+        rows = []
         for bn in visible:
             sa = self.songs[bn]
             title_m = re.search(r"<title>([^<]*)</title>", sa.entry_xml or "")
@@ -2018,7 +2041,9 @@ class App:
             jacket = "yes" if sa.jacket_arc else "no"
             status = self._status_for(bn)
             mark = "[x]" if self.checked.get(bn) else "[ ]"
-            self.tree.insert("", "end", iid=bn, values=(mark, bn, title, tiers, audio, jacket, status))
+            rows.append((mark, bn, title, tiers, audio, jacket, status))
+        for row in sort_song_rows(rows, self._tree_columns.index(self.sort_col), self.sort_desc):
+            self.tree.insert("", "end", iid=row[1], values=row)
         n_checked = sum(1 for v in self.checked.values() if v)
         self.count_label.configure(text=f"{len(visible)} shown / {len(self.songs)} total — {n_checked} selected")
 
@@ -2138,6 +2163,14 @@ class App:
         except queue.Empty:
             pass
         self.root.after(100, self._drain_log_queue)
+
+
+def sort_song_rows(rows: list, col: int, descending: bool = False) -> list:
+    """Rows of the song table ordered by one column. Rows that tie keep
+    basename order, so sorting by Status lists every "new" song together and
+    every "in target" song together, each group A to Z."""
+    by_name = sorted(rows, key=lambda r: r[1].lower())
+    return sorted(by_name, key=lambda r: str(r[col]).lower(), reverse=descending)
 
 
 def report_fatal(summary: str, detail: str) -> None:

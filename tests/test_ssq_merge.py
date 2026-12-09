@@ -258,10 +258,6 @@ class TemplateKeepsEntries(Base):
         self.assertIsNotNone(again["efgh"].entry_xml)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class SameFolderGuard(Base):
     def test_game_folder_is_refused_as_its_own_source(self):
         install = self.tmp / "game"
@@ -393,3 +389,25 @@ class SongListSize(Base):
         self.assertEqual(asked, [])
         self.assertEqual(self._arc(install), arc)
         self.assertEqual(self._dll(install), dll)
+
+
+class SongTableSort(unittest.TestCase):
+    ROWS = [("[ ]", "zeta", "B song", "-", "yes", "yes", "new"),
+            ("[x]", "alfa", "c song", "-", "no", "yes", "in target (adds only missing charts)"),
+            ("[ ]", "mike", "A song", "-", "yes", "no", "new"),
+            ("[ ]", "beta", "d song", "-", "yes", "yes", "in target (adds only missing charts)")]
+
+    def names(self, col, desc=False):
+        return [r[1] for r in tool.sort_song_rows(self.ROWS, col, desc)]
+
+    def test_status_groups_new_and_in_target(self):
+        self.assertEqual(self.names(6), ["alfa", "beta", "mike", "zeta"])
+        self.assertEqual(self.names(6, True), ["mike", "zeta", "alfa", "beta"])
+
+    def test_title_and_ticked_columns(self):
+        self.assertEqual(self.names(2), ["mike", "zeta", "alfa", "beta"])
+        self.assertEqual(self.names(0, True)[0], "alfa")
+
+
+if __name__ == "__main__":
+    unittest.main()
